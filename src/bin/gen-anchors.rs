@@ -12,7 +12,7 @@
 //! Model paths default to the local checkouts; override any with the matching
 //! VITNI_GGUF_* env var. Missing models are skipped (recorded as null).
 extern crate alloc;
-use vitni_tensor::cert::builder::{compute_digest_v1, REGIME};
+use vitni_tensor::cert::builder::{compute_digest_v1, LEGACY_REGIME_2, REGIME};
 use vitni_tensor::model::{config::Config, gguf::GgufFile, inference, quant_weights::QuantizedWeights};
 use vitni_tensor::{Shape, Storage, Tensor};
 
@@ -52,20 +52,28 @@ fn matmul_pin() -> u64 {
 /// (model_digest_v2, model_digest_v1, generated_tokens) for one model, or None.
 /// The digest binds `model_id`, so the canonical model name is used as the id —
 /// the anchor is then self-describing and reproducible from the manifest alone.
-fn model_digest(name: &str, path: &str, prompt: &[u32], n: usize) -> Option<(String, String, Vec<u32>)> {
+fn model_digest(name: &str, path: &str, prompt: &[u32], n: usize, legacy: bool) -> Option<(String, String, Vec<u32>)> {
     let blob = std::fs::read(path).ok()?;
     let wh = *blake3::hash(&blob).as_bytes();
     let gguf = GgufFile::parse(&blob).ok()?;
     let cfg = Config::from_gguf(&gguf).ok()?;
     let w = QuantizedWeights::from_gguf(&gguf, &cfg).ok()?;
     let req = inference::Request { model_id: name, prompt_tokens: prompt, n_new_tokens: n };
-    let a = inference::run_quantized(&cfg, &w, &wh, &req).ok()?;
+    let a = if legacy {
+        inference::run_quantized_legacy_regime2(&cfg, &w, &wh, &req)
+    } else {
+        inference::run_quantized(&cfg, &w, &wh, &req)
+    }
+    .ok()?;
     let c = &a.cert;
     let v1 = compute_digest_v1(&c.inputs, &c.outputs, &c.ops, &c.activations, &c.interventions);
     Some((hex(&c.digest), hex(&v1), a.generated_tokens))
 }
 
 fn main() {
+    // `--legacy` re-derives the frozen regime-2 anchors (regime-manifest.regime-2.json).
+    let legacy = std::env::args().any(|a| a == "--legacy");
+    let regime = if legacy { LEGACY_REGIME_2 } else { REGIME };
     // Standard reproduction vector: "Once upon a time," (TinyLlama tokenization;
     // all IDs < 32000 so it is a valid, well-defined prompt for every model).
     let prompt: Vec<u32> = vec![1, 9038, 2501, 263, 931, 29892];
@@ -79,7 +87,7 @@ fn main() {
     let mut model_lines: Vec<String> = Vec::new();
     for (name, env, default) in models {
         let path = std::env::var(env).unwrap_or_else(|_| default.to_string());
-        match model_digest(name, &path, &prompt, n_new) {
+        match model_digest(name, &path, &prompt, n_new, legacy) {
             Some((v2, v1, toks)) => {
                 let t: Vec<String> = toks.iter().map(|x| x.to_string()).collect();
                 model_lines.push(format!(
@@ -93,7 +101,7 @@ fn main() {
 
     let prompt_s: Vec<String> = prompt.iter().map(|x| x.to_string()).collect();
     println!("{{");
-    println!("  \"regime\": \"{}\",", REGIME);
+    println!("  \"regime\": \"{}\",", regime);
     println!("  \"prompt_tokens\": [{}],", prompt_s.join(", "));
     println!("  \"n_new_tokens\": {},", n_new);
     println!("  \"pins\": {{");

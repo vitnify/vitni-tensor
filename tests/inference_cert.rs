@@ -209,14 +209,9 @@ fn stories15m_real_weights_cert_and_replay() {
     let first = inference::run(&cfg, &weights, &weights_hash, &req).expect("first run");
     eprintln!("generated: {:?}", first.generated_tokens);
     eprintln!("cert digest: {}", first.cert.digest_hex());
-    // 5 NEW tokens after the prompt [BOS=1]. Greedy decoding under
-    // the reference implementation semantics (prompt populates KV, predictions
-    // are tokens AT positions >= prompt_len). This sequence is the
-    // model's deterministic continuation: 9038 ("▁Once") was the
-    // prediction AT pos=0 (used as input at pos=1, not pushed); from
-    // there each subsequent argmax becomes the next "Once upon a
-    // time," then the next narrative token.
-    assert_eq!(first.generated_tokens, vec![2501, 263, 931, 29892, 727]);
+    // 5 new tokens after the prompt [BOS=1], starting with the first one the model
+    // predicts: 9038 ("Once"). Regime-2 left that token out.
+    assert_eq!(first.generated_tokens, vec![9038, 2501, 263, 931, 29892]);
 
     // Second run from scratch — "the verifier." Fresh state, same
     // inputs, must produce bit-identical cert.

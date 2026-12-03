@@ -40,6 +40,11 @@ fn main() {
             std::env::set_var(key, value);
         }
     }
+    // Old regimes are re-run on the CPU (`vitni-receipt --regime`). Refuse rather than
+    // silently answer under the current one.
+    if let Some(r) = arg("--regime") {
+        assert_eq!(r, vitni_tensor::cert::builder::REGIME, "unsupported --regime on Metal");
+    }
     let path = arg("--gguf").expect("usage: --gguf PATH --prompt \"1,2,3\" [--n 16]");
     let prompt: Vec<u32> = arg("--prompt")
         .expect("--prompt \"comma,separated,token,ids\"")

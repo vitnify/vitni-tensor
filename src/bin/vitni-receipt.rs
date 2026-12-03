@@ -5,8 +5,9 @@
 //! The vitnify SDK calls this and records the digest into the run's `llm_call` event,
 //! so the signed execution receipt binds what the model actually computed.
 //!
-//! Usage: vitni-receipt --gguf PATH --prompt "1,9038,2501" [--n 16]
+//! Usage: vitni-receipt --gguf PATH --prompt "1,9038,2501" [--n 16] [--regime R]
 extern crate alloc;
+use vitni_tensor::cert::builder::{LEGACY_REGIME_2, REGIME};
 use vitni_tensor::model::{config::Config, gguf::GgufFile, inference, quant_weights::QuantizedWeights};
 
 fn hex(b: &[u8]) -> String {
@@ -35,7 +36,18 @@ fn main() {
 
     let model_id = arg("--model-id").unwrap_or_else(|| "vitni-receipt".to_string());
     let req = inference::Request { model_id: &model_id, prompt_tokens: &prompt, n_new_tokens: n };
-    let a = inference::run_quantized(&cfg, &weights, &weights_hash, &req).expect("run");
+    // `--regime vitni-regime-2` re-runs an old receipt so it can be checked. Anything
+    // unrecognised is an error: never answer under a different regime than was asked for.
+    let regime = arg("--regime").unwrap_or_else(|| REGIME.to_string());
+    let a = match regime.as_str() {
+        REGIME => inference::run_quantized(&cfg, &weights, &weights_hash, &req),
+        LEGACY_REGIME_2 => inference::run_quantized_legacy_regime2(&cfg, &weights, &weights_hash, &req),
+        other => {
+            eprintln!("unsupported --regime {other} (supported: {REGIME}, {LEGACY_REGIME_2})");
+            std::process::exit(2);
+        }
+    }
+    .expect("run");
 
     // The shipped `model_digest` is v2 (binds the numerical REGIME). The frozen v1
     // digest for the same run is emitted too, so a pre-regime (v1) receipt stays
@@ -48,7 +60,7 @@ fn main() {
     println!(
         "{{\"model_digest\":\"{}\",\"regime\":\"{}\",\"model_digest_v1\":\"{}\",\"weights_hash\":\"{}\",\"tokens\":[{}]}}",
         hex(&c.digest),
-        vitni_tensor::cert::builder::REGIME,
+        regime,
         hex(&digest_v1),
         hex(&weights_hash),
         toks.join(",")

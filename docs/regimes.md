@@ -10,7 +10,18 @@ vitni-tensor defines two live regimes. **Both are fully deterministic and reprod
 bit-for-bit across devices.** They are two different numeric *contracts*, not a quality
 hierarchy — "which deterministic answer," not "deterministic vs not."
 
-## regime-2 — `vitni-regime-2` (shipped default, anchored)
+## Output rule: `vitni-regime-2.1` (current tag)
+
+`vitni-regime-2.1` uses the regime-2 arithmetic below, unchanged. It differs in one rule:
+`output_tokens` starts at the **first** generated token. Regime-2 fed that token back into
+the model but did not record it, so it recorded tokens 2 to n+1 and a one-token answer was
+not committed.
+
+To check a regime-2 receipt, re-run it with `vitni-receipt --regime vitni-regime-2`
+(CPU only). Its anchors are frozen in `regime-manifest.regime-2.json`. A v1 digest carries
+no regime, so a v1 receipt issued under regime-2 also needs that flag.
+
+## regime-2 arithmetic (shipped default, anchored)
 
 - **Arithmetic.** Q4_K linears via the float-activation fused kernel; fixed-order fp32
   reductions for rms / softmax / attention / matmul (the canonical reduction); exact-integer
@@ -43,9 +54,9 @@ hierarchy — "which deterministic answer," not "deterministic vs not."
   float activations, but it is a *different deterministic answer*, not a noisy one — and it is
   faithful to how the quantized model is normally served. As an **attestation**, regime-3 is
   exactly as high-fidelity as regime-2: it verifiably records precisely what ran.
-- **Status: reserved / not yet anchored.** The bound `REGIME` string is still `vitni-regime-2`,
+- **Status: reserved / not yet anchored.** The bound `REGIME` string is still `vitni-regime-2.1`,
   and there are no published regime-3 anchors. A regime-3 result is reproducible by re-running
-  the engine in regime-3, but it does **not** verify against the current (regime-2) anchors.
+  the engine in regime-3, but it does **not** verify against the current (regime-2.1) anchors.
   Making regime-3 a *published* standard is a one-time, versioned **re-anchor**: bump `REGIME`
   to `vitni-regime-3`, regenerate `regime-manifest.json`, and tell verifiers of regime-2
   receipts that the era changed (support both). That is a deliberate release decision, not a
