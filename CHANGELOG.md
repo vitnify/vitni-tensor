@@ -3,7 +3,7 @@
 All notable changes to `vitni-tensor` are documented here.
 This project follows [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.4.1] — 2026-12-03
 
 - **Fixed: Q4_0 element order.** Byte `k` of a Q4_0 block holds elements `k` and `k+16`, as in
   ggml; the engine read and wrote them as `2k` and `2k+1`, so standard Q4_0 files gave wrong
