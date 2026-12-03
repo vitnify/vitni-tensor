@@ -3,6 +3,14 @@
 All notable changes to `vitni-tensor` are documented here.
 This project follows [Semantic Versioning](https://semver.org).
 
+## [0.4.1] — 2026-12-03
+
+- **Fixed: Q4_0 element order.** Byte `k` of a Q4_0 block holds elements `k` and `k+16`, as in
+  ggml; the engine read and wrote them as `2k` and `2k+1`, so standard Q4_0 files gave wrong
+  results. Affects CPU Q4_0 weights and Q4_0 embeddings on every backend. Other tensor types
+  and all published anchors are unchanged. Digests of Q4_0 runs whose output changes will
+  differ from earlier releases, and blobs written by the old `quantize_q4_0` must be rewritten.
+
 ## [0.4.0] — 2026-12-03
 
 **Receipt fix. Every published digest moves; the arithmetic does not.**
