@@ -10,8 +10,8 @@
 //! Q4_0 — 18 bytes per 32 weights:
 //!   [scale: u16 LE f16][qs: u8; 16]
 //!   weight[i] = scale * (qs_nibble[i] - 8)        for i in 0..32
-//!   qs_nibble[2k]   = qs[k] & 0x0F
-//!   qs_nibble[2k+1] = qs[k] >> 4
+//!   qs_nibble[k]    = qs[k] & 0x0F                for k in 0..16
+//!   qs_nibble[k+16] = qs[k] >> 4
 //!
 //! Q8_0 — 34 bytes per 32 weights:
 //!   [scale: u16 LE f16][qs: i8; 32]
@@ -103,8 +103,8 @@ pub fn dequantize_q4_0(q4_data: &[u8]) -> Result<Vec<f32>> {
             let byte = qs[k];
             let lo = (byte & 0x0F) as i32 - 8;
             let hi = (byte >> 4) as i32 - 8;
-            out[out_off + 2 * k]     = scale * lo as f32;
-            out[out_off + 2 * k + 1] = scale * hi as f32;
+            out[out_off + k]      = scale * lo as f32;
+            out[out_off + k + 16] = scale * hi as f32;
         }
     }
     Ok(out)
@@ -139,8 +139,8 @@ pub fn quantize_q4_0(data: &[f32]) -> Result<Vec<u8>> {
         out[off..off + 2].copy_from_slice(&f32_to_f16(scale).to_le_bytes());
 
         for k in 0..16 {
-            let x0 = block[2 * k] * inv_scale + 8.5;
-            let x1 = block[2 * k + 1] * inv_scale + 8.5;
+            let x0 = block[k] * inv_scale + 8.5;
+            let x1 = block[k + 16] * inv_scale + 8.5;
             let q0 = (x0 as i32).clamp(0, 15) as u8;
             let q1 = (x1 as i32).clamp(0, 15) as u8;
             out[off + 2 + k] = q0 | (q1 << 4);
@@ -1797,6 +1797,34 @@ mod tests {
             "Q8_0 relative MAE {} > 0.5% — quantization broken",
             mae_rel
         );
+    }
+
+    /// The bytes are written by hand, not by `quantize_q4_0`: a round trip through our own
+    /// writer cannot see an element order that the reader and writer both get wrong.
+    #[test]
+    fn q4_0_matches_the_ggml_element_order() {
+        // scale 1.0; byte k holds element k (low nibble) and element k+16 (high nibble).
+        let mut block = vec![0x00u8, 0x3C];
+        for k in 0..16u8 {
+            block.push(k | ((15 - k) << 4));
+        }
+        let want: alloc::vec::Vec<f32> = (0..16)
+            .map(|k| k as f32 - 8.0)
+            .chain((0..16).map(|k| 7.0 - k as f32))
+            .collect();
+        assert_eq!(dequantize_q4_0(&block).unwrap(), want);
+
+        // The writer must emit the same bytes (|-8| is the largest value, so scale is 1.0).
+        assert_eq!(quantize_q4_0(&want).unwrap(), block);
+
+        // And the matmul must see the same order.
+        for i in 0..32 {
+            let mut x = vec![0f32; 32];
+            x[i] = 1.0;
+            let mut y = [0f32];
+            linear_q4_0_cpu(&x, &block, &mut y, 1, 32, 1).unwrap();
+            assert_eq!(y[0], want[i], "element {}", i);
+        }
     }
 
     #[test]
