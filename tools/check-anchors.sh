@@ -28,7 +28,13 @@ cd "$(dirname "$0")/.."
 
 command -v jq >/dev/null || { echo "check-anchors: jq is required" >&2; exit 2; }
 
+# Pass --legacy to check the frozen regime-2 anchors instead.
 MANIFEST="regime-manifest.json"
+legacy_args=""
+if [ "${1:-}" = "--legacy" ]; then
+  MANIFEST="regime-manifest.regime-2.json"
+  legacy_args="--legacy"
+fi
 [ -f "$MANIFEST" ] || { echo "check-anchors: $MANIFEST not found" >&2; exit 2; }
 
 # VITNI_ANCHOR_FEATURES lets CI run the guard under a cargo feature (e.g.
@@ -44,7 +50,7 @@ cargo build --release $feat_args --bin gen-anchors >/dev/null 2>&1
 
 NEW="$(mktemp)"
 trap 'rm -f "$NEW"' EXIT
-./target/release/gen-anchors > "$NEW"
+./target/release/gen-anchors $legacy_args > "$NEW"
 
 fail=0
 checked=0
@@ -65,6 +71,10 @@ done
 # Per-model anchors. gen-anchors emits `null` for a model whose GGUF it could not
 # read, so a null entry in its output means "not available here" -> skip.
 for name in $(jq -r '.models | keys[]' "$MANIFEST"); do
+  if [ "$(jq -c --arg m "$name" '.models[$m]' "$MANIFEST")" = "null" ]; then
+    echo "PENDING $name (no anchor published yet)"
+    continue
+  fi
   regen="$(jq -S -c --arg m "$name" '.models[$m]' "$NEW")"
   if [ "$regen" = "null" ] || [ -z "$regen" ]; then
     echo "SKIP   $name (checkpoint not available)"
@@ -84,7 +94,7 @@ done
 
 if [ "$fail" -ne 0 ]; then
   echo
-  echo "check-anchors: regime-manifest.json is stale vs the engine." >&2
+  echo "check-anchors: $MANIFEST is stale vs the engine." >&2
   echo "               run: cargo run --release --bin gen-anchors > regime-manifest.json" >&2
   exit 1
 fi

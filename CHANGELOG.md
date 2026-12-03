@@ -3,6 +3,18 @@
 All notable changes to `vitni-tensor` are documented here.
 This project follows [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+**Receipt fix. Every published digest moves; the arithmetic does not.**
+
+- **Fixed:** receipts now commit the first generated token. Previously it was fed back into
+  the model but left out of `output_tokens`, so `n_new = 1` recorded the second token.
+  Affects every path that uses the engine's generation drivers (CPU, Metal, CUDA, `VitniModel`).
+- `REGIME` is now `vitni-regime-2.1`. Reduction and transcendental pins are unchanged.
+- Old receipts remain checkable on CPU: `vitni-receipt --regime vitni-regime-2`,
+  `inference::run_quantized_legacy_regime2`, and `tools/check-anchors.sh --legacy`.
+  The frozen anchors are in `regime-manifest.regime-2.json`.
+
 ## [0.3.3] — 2026-11-13
 
 - Metal SiLU/SwiGLU: preserve CPU signed zero when exp overflows, normalize

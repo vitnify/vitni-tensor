@@ -132,49 +132,10 @@ pub fn run_with_sink<S: CertSink>(
 
     // ---- run the inference ----
     let mut state = RunState::new(cfg);
-    let mut generated: Vec<u32> = Vec::with_capacity(req.n_new_tokens);
-
-    // Decode loop mirrors the reference/karpathy llama2.c:
-    //
-    //   for pos in 0..(prompt_len + n_new):
-    //     logits = forward(cur, pos)
-    //     next = if pos < prompt_len - 1: prompt[pos+1]     (still feeding prompt)
-    //            else:                    argmax(logits)
-    //     if pos >= prompt_len: push(next)                  (past prompt — new token)
-    //     cur = next
-    //
-    // The split lets pos == prompt_len-1 compute the LAST prompt-driven
-    // forward pass (which populates KV cache for that position) without
-    // either forcing OR pushing — its argmax becomes the input at
-    // pos = prompt_len, where pushing starts.
-    let prompt_len = req.prompt_tokens.len();
-    if prompt_len == 0 {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape(
-            "prompt_tokens must not be empty",
-        )));
-    }
-    let total = prompt_len + req.n_new_tokens;
-    if total > cfg.seq_len {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape(
-            "prompt + n_new_tokens exceeds seq_len",
-        )));
-    }
-    let mut cur = req.prompt_tokens[0];
-    for pos in 0..total {
-        let logits = forward::step(cfg, weights, &mut state, cur, pos)
-            .map_err(RunError::Inference)?;
-        let argmax = logits.argmax_last_dim().map_err(RunError::Inference)?;
-        let picked = argmax_u32(&argmax);
-        let next = if pos + 1 < prompt_len {
-            req.prompt_tokens[pos + 1]
-        } else {
-            picked
-        };
-        if pos >= prompt_len {
-            generated.push(next);
-        }
-        cur = next;
-    }
+    let generated = generate_greedy(cfg, req, OutputRule::FromFirst, |cur, pos| {
+        forward::step(cfg, weights, &mut state, cur, pos)
+    })
+    .map_err(RunError::Inference)?;
 
     // ---- bind outputs ----
     let output_bytes = u32_slice_to_le_bytes(&generated);
@@ -288,7 +249,7 @@ pub fn run_quantized_with_sink<S: CertSink>(
 /// Regime-3 CPU reference: the same forward, but the k-quant linears use the
 /// integer-activation + running-sum path. UNPUBLISHED regime — this exists so a
 /// regime-3 GPU backend can be validated against a CPU cert computed the same way.
-/// It does not change `run_quantized` (regime-2, shipped) or the bound REGIME string;
+/// It does not change `run_quantized` (the shipped regime) or the bound REGIME string;
 /// shipping regime-3 (the REGIME-string + anchor change) is a separate re-anchor step.
 pub fn run_quantized_regime3(
     cfg: &Config,
@@ -322,7 +283,102 @@ pub fn run_quantized_with_forward<S, F>(
     req: &Request,
     sink: &mut S,
     tier: u8,
-    mut forward: F,
+    forward: F,
+) -> core::result::Result<(Outcome, u64), RunError<S::Error>>
+where
+    S: CertSink,
+    F: FnMut(u32, usize) -> crate::error::Result<Tensor>,
+{
+    run_forward_with_rule(cfg, weights_blob_hash, req, sink, tier, OutputRule::FromFirst, forward)
+}
+
+/// Re-run a receipt issued under `vitni-regime-2`, for verification only.
+///
+/// That regime left the first generated token out of `output_tokens` and recorded the
+/// `n_new_tokens` after it. This reproduces those tokens and that digest exactly, bound to
+/// the old regime name. `Outcome::cert.digest` is the regime-2 digest, and
+/// `compute_digest_v1` over the same cert gives the matching v1 digest. Do not issue new
+/// receipts with it: the first token is not committed.
+pub fn run_quantized_legacy_regime2(
+    cfg: &Config,
+    weights: &QuantizedWeights<'_>,
+    weights_blob_hash: &[u8; 32],
+    req: &Request,
+) -> Result<Outcome> {
+    let mut state = RunState::new(cfg);
+    let r = run_forward_with_rule(
+        cfg, weights_blob_hash, req, &mut crate::cert::NullSink, 0, OutputRule::LegacySkipFirst,
+        move |cur, pos| forward_quantized::step(cfg, weights, &mut state, cur, pos),
+    );
+    let (mut out, _) = r.map_err(|e| match e {
+        RunError::Inference(e) => e,
+        RunError::Sink(_) => unreachable!("NullSink is infallible"),
+    })?;
+    bind_legacy_regime2(&mut out.cert);
+    Ok(out)
+}
+
+fn bind_legacy_regime2(cert: &mut Cert) {
+    cert.digest = crate::cert::builder::compute_digest_for_regime(
+        crate::cert::builder::LEGACY_REGIME_2,
+        &cert.inputs, &cert.outputs, &cert.ops, &cert.activations, &cert.interventions,
+    );
+}
+
+/// Which generated tokens a receipt records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputRule {
+    /// Current: every generated token, starting with the one predicted by the last
+    /// prompt token.
+    FromFirst,
+    /// `vitni-regime-2` and earlier: skips that first token.
+    LegacySkipFirst,
+}
+
+/// The one greedy loop behind every per-token driver.
+fn generate_greedy<F>(cfg: &Config, req: &Request, rule: OutputRule, mut forward: F) -> Result<Vec<u32>>
+where
+    F: FnMut(u32, usize) -> Result<Tensor>,
+{
+    let prompt_len = req.prompt_tokens.len();
+    let n = req.n_new_tokens;
+    check_lengths(cfg, req)?;
+    // The last prompt position already predicts new token 1, so n new tokens need
+    // prompt_len + n - 1 steps. n = 0 still runs the whole prompt, as prefill does.
+    let (steps, first_recorded) = match rule {
+        OutputRule::FromFirst => (prompt_len + n.max(1) - 1, prompt_len - 1),
+        OutputRule::LegacySkipFirst => (prompt_len + n, prompt_len),
+    };
+    let mut generated = Vec::with_capacity(n);
+    let mut cur = req.prompt_tokens[0];
+    for pos in 0..steps {
+        let picked = argmax_u32(&forward(cur, pos)?.argmax_last_dim()?);
+        if pos >= first_recorded && generated.len() < n {
+            generated.push(picked);
+        }
+        cur = if pos + 1 < prompt_len { req.prompt_tokens[pos + 1] } else { picked };
+    }
+    Ok(generated)
+}
+
+fn check_lengths(cfg: &Config, req: &Request) -> Result<()> {
+    if req.prompt_tokens.is_empty() {
+        return Err(crate::error::Error::InvalidShape("prompt_tokens must not be empty"));
+    }
+    if req.prompt_tokens.len() + req.n_new_tokens > cfg.seq_len {
+        return Err(crate::error::Error::InvalidShape("prompt + n_new_tokens exceeds seq_len"));
+    }
+    Ok(())
+}
+
+fn run_forward_with_rule<S, F>(
+    cfg: &Config,
+    weights_blob_hash: &[u8; 32],
+    req: &Request,
+    sink: &mut S,
+    tier: u8,
+    rule: OutputRule,
+    forward: F,
 ) -> core::result::Result<(Outcome, u64), RunError<S::Error>>
 where
     S: CertSink,
@@ -342,35 +398,7 @@ where
     let n_new_bytes = (req.n_new_tokens as u32).to_le_bytes();
     builder.declare_input("n_new_tokens", &n_new_bytes);
 
-    let mut generated: Vec<u32> = Vec::with_capacity(req.n_new_tokens);
-    let prompt_len = req.prompt_tokens.len();
-    if prompt_len == 0 {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape(
-            "prompt_tokens must not be empty",
-        )));
-    }
-    let total = prompt_len + req.n_new_tokens;
-    if total > cfg.seq_len {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape(
-            "prompt + n_new_tokens exceeds seq_len",
-        )));
-    }
-
-    let mut cur = req.prompt_tokens[0];
-    for pos in 0..total {
-        let logits = forward(cur, pos).map_err(RunError::Inference)?;
-        let argmax = logits.argmax_last_dim().map_err(RunError::Inference)?;
-        let picked = argmax_u32(&argmax);
-        let next = if pos + 1 < prompt_len {
-            req.prompt_tokens[pos + 1]
-        } else {
-            picked
-        };
-        if pos >= prompt_len {
-            generated.push(next);
-        }
-        cur = next;
-    }
+    let generated = generate_greedy(cfg, req, rule, forward).map_err(RunError::Inference)?;
 
     let output_bytes = u32_slice_to_le_bytes(&generated);
     let output_hash = *::blake3::hash(&output_bytes).as_bytes();
@@ -416,25 +444,21 @@ where
     let n_new_bytes = (req.n_new_tokens as u32).to_le_bytes();
     builder.declare_input("n_new_tokens", &n_new_bytes);
 
+    check_lengths(cfg, req).map_err(RunError::Inference)?;
     let prompt_len = req.prompt_tokens.len();
-    if prompt_len == 0 {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape("prompt_tokens must not be empty")));
-    }
-    if prompt_len + req.n_new_tokens > cfg.seq_len {
-        return Err(RunError::Inference(crate::error::Error::InvalidShape("prompt + n_new_tokens exceeds seq_len")));
-    }
 
-    // Batched prefill: primes cache for 0..P-1, returns logits at pos P-1. Its argmax is the
-    // position-P input token (fed, not recorded); the n_new recorded tokens come from decode,
-    // so generated[i] = argmax(logits@(prompt_len+i)) — exactly matching the per-token loop.
+    // Prefill primes the cache for 0..P-1 and returns the logits at P-1, whose argmax is
+    // new token 1. It is recorded, exactly as in the per-token loop.
     let last_prompt = prefill(req.prompt_tokens).map_err(RunError::Inference)?;
     let mut cur = argmax_u32(&last_prompt.argmax_last_dim().map_err(RunError::Inference)?);
     let mut generated: Vec<u32> = Vec::with_capacity(req.n_new_tokens);
-    for i in 0..req.n_new_tokens {
-        let logits = decode(cur, prompt_len + i).map_err(RunError::Inference)?;
-        let picked = argmax_u32(&logits.argmax_last_dim().map_err(RunError::Inference)?);
-        generated.push(picked);
-        cur = picked;
+    if req.n_new_tokens > 0 {
+        generated.push(cur);
+    }
+    for i in 1..req.n_new_tokens {
+        let logits = decode(cur, prompt_len + i - 1).map_err(RunError::Inference)?;
+        cur = argmax_u32(&logits.argmax_last_dim().map_err(RunError::Inference)?);
+        generated.push(cur);
     }
 
     let output_bytes = u32_slice_to_le_bytes(&generated);
@@ -532,5 +556,89 @@ mod regime3_tests {
         assert_eq!(l3, l3b, "regime-3 step not deterministic (logits)");
         assert!(diffs > 0, "regime-3 logits == regime-2 — the integer linears are NOT engaged");
         std::eprintln!("PASS: regime-3 forward runs, deterministic, and the integer linears are engaged");
+    }
+}
+
+/// Model-free tests of which tokens a receipt commits. The stand-in model predicts
+/// `token + 1`, so prompt [5, 6] must generate 7, 8, 9, ...
+#[cfg(test)]
+mod output_rule_tests {
+    use super::*;
+    use crate::cert::NullSink;
+    use crate::shape::Shape;
+
+    fn cfg() -> Config {
+        Config {
+            dim: 8, hidden_dim: 16, n_layers: 1, n_heads: 2, n_kv_heads: 2,
+            vocab_size: 32, seq_len: 16, shared_weights: true,
+        }
+    }
+    fn next(tok: u32, _pos: usize) -> Result<Tensor> {
+        let mut v = alloc::vec![0f32; 32];
+        v[(tok as usize + 1) % 32] = 1.0;
+        Tensor::from_f32(v, Shape::new(&[32])?)
+    }
+    fn req(n: usize) -> Request<'static> {
+        Request { model_id: "t", prompt_tokens: &[5, 6], n_new_tokens: n }
+    }
+    fn per_token(n: usize) -> Outcome {
+        run_quantized_with_forward(&cfg(), &[0; 32], &req(n), &mut NullSink, 0, next).unwrap().0
+    }
+
+    #[test]
+    fn one_token_answer_is_the_one_recorded() {
+        let o = per_token(1);
+        assert_eq!(o.generated_tokens, [7]);
+        assert_eq!(o.cert.output("output_tokens"), Some(&7u32.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn records_every_token_from_the_first() {
+        assert_eq!(per_token(3).generated_tokens, [7, 8, 9]);
+        assert!(per_token(0).generated_tokens.is_empty());
+    }
+
+    #[test]
+    fn single_token_prompt_records_first() {
+        let r = Request { model_id: "t", prompt_tokens: &[5], n_new_tokens: 2 };
+        let o = run_quantized_with_forward(&cfg(), &[0; 32], &r, &mut NullSink, 0, next).unwrap().0;
+        assert_eq!(o.generated_tokens, [6, 7]);
+    }
+
+    #[test]
+    fn prefill_matches_per_token() {
+        for n in 0..5 {
+            let mut positions = Vec::new();
+            let (p, _) = run_quantized_with_prefill(
+                &cfg(), &[0; 32], &req(n), &mut NullSink, 0,
+                |prompt| next(*prompt.last().unwrap(), prompt.len() - 1),
+                |t, pos| { positions.push(pos); next(t, pos) },
+            ).unwrap();
+            let s = per_token(n);
+            assert_eq!(p.generated_tokens, s.generated_tokens);
+            assert_eq!(p.cert.digest, s.cert.digest);
+            assert_eq!(positions, (2..2 + n.saturating_sub(1)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn legacy_rule_skips_first_and_differs() {
+        let (mut old, _) = run_forward_with_rule(
+            &cfg(), &[0; 32], &req(2), &mut NullSink, 0, OutputRule::LegacySkipFirst, next,
+        ).unwrap();
+        bind_legacy_regime2(&mut old.cert);
+        assert_eq!(old.generated_tokens, [8, 9]);
+        assert_ne!(old.cert.digest, per_token(2).cert.digest);
+    }
+
+    #[test]
+    fn length_limits_unchanged() {
+        let run = |p: &[u32], n| {
+            let r = Request { model_id: "t", prompt_tokens: p, n_new_tokens: n };
+            run_quantized_with_forward(&cfg(), &[0; 32], &r, &mut NullSink, 0, next).is_ok()
+        };
+        assert!(run(&[5, 6], 14));
+        assert!(!run(&[5, 6], 15));
+        assert!(!run(&[], 1));
     }
 }

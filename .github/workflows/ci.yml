@@ -120,6 +120,12 @@ jobs:
           VITNI_GGUF_TINYLLAMA: ${{ github.workspace }}/ci-models/tinyllama-1.1b-Q4_K_M.gguf
         run: bash tools/check-anchors.sh
 
+      # Old receipts must stay checkable: re-derive the frozen regime-2 anchors too.
+      - name: Guard the frozen regime-2 anchors
+        env:
+          VITNI_GGUF_TINYLLAMA: ${{ github.workspace }}/ci-models/tinyllama-1.1b-Q4_K_M.gguf
+        run: bash tools/check-anchors.sh --legacy
+
       # The anchors are the serial/default contract. A build that computes different
       # bits must fail here, not ship silently — that is exactly how the std-parallel
       # Q4_K kernel once diverged. (TinyLlama happens to agree under both paths, so the

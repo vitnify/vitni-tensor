@@ -445,7 +445,16 @@ impl CertBuilder {
 // This is the receipt regime tag; it is unrelated to the experimental reduction
 // *variant* names in `ops::quant` (canonical_dot_regime2 etc.), which are
 // test-only order references, not the shipped contract.
-pub const REGIME: &str = "vitni-regime-2";
+//
+// regime-2.1 (2026-12): arithmetic UNCHANGED from regime-2 and no reduction pin moved.
+// What changed is the output rule: `output_tokens` now starts at the first generated token.
+// Regime-2 fed that token back but never recorded it, so a one-token answer was not
+// committed. (3 is reserved for the integer-activation arithmetic.)
+pub const REGIME: &str = "vitni-regime-2.1";
+
+/// Previous regime tag. Kept so its receipts can still be re-run and checked, see
+/// `model::inference::run_quantized_legacy_regime2`.
+pub const LEGACY_REGIME_2: &str = "vitni-regime-2";
 
 /// Compute the canonical BLAKE3 binding digest for the SHIPPED format,
 /// `vitnify-receipt v2`. Identical to v1 except the domain is `v2` and the numerical
@@ -470,10 +479,23 @@ fn compute_digest(
     activations: &[ActivationRecord],
     interventions: &[InterventionRecord],
 ) -> [u8; 32] {
+    compute_digest_for_regime(REGIME, inputs, outputs, ops, activations, interventions)
+}
+
+/// The v2 digest bound to an explicit regime tag, for verifying receipts from an earlier
+/// regime. New receipts always bind [`REGIME`].
+pub(crate) fn compute_digest_for_regime(
+    regime: &str,
+    inputs: &[CertField],
+    outputs: &[CertField],
+    ops: &[OpRecord],
+    activations: &[ActivationRecord],
+    interventions: &[InterventionRecord],
+) -> [u8; 32] {
     let mut hasher = ::blake3::Hasher::new();
     hasher.update(b"vitnify-receipt v2\x00");
-    write_leb128(&mut hasher, REGIME.len() as u64);
-    hasher.update(REGIME.as_bytes());
+    write_leb128(&mut hasher, regime.len() as u64);
+    hasher.update(regime.as_bytes());
     write_sections(&mut hasher, inputs, outputs, ops, activations, interventions);
     *hasher.finalize().as_bytes()
 }
@@ -737,9 +759,17 @@ mod tests {
         let cert = b.finalize();
         assert_eq!(
             cert.digest_hex(),
-            // Pinned under REGIME = "vitni-regime-2" (canonical rms/softmax/attention).
-            "e5e3e78f7f5ed99a867d464176a66a1af7727752ee7f30c813c6edd24d0b15a5",
+            // Pinned under REGIME = "vitni-regime-2.1".
+            "c899f8f02af017908c0f12f345a0fd7c708e0b5836deafec63e515f1cf05ad60",
             "vitnify-receipt v2 binding or REGIME changed — this invalidates issued receipts"
+        );
+        // The regime-2 pin must not move: old receipts are still checked against it.
+        let old = compute_digest_for_regime(LEGACY_REGIME_2, &cert.inputs, &cert.outputs,
+                                            &cert.ops, &cert.activations, &cert.interventions);
+        assert_eq!(
+            Cert { digest: old, ..cert.clone() }.digest_hex(),
+            "e5e3e78f7f5ed99a867d464176a66a1af7727752ee7f30c813c6edd24d0b15a5",
+            "regime-2 verification broke"
         );
         // The regime binding must actually matter: the same fields under the FROZEN v1
         // format produce a DIFFERENT digest, so a v1 and a v2 receipt for the same run
